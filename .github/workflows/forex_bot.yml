@@ -34,8 +34,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TARGET_IMPACTS: "High"
-          TARGET_CURRENCIES: "USD,EUR,GBP,JPY,CAD,AUD,CHF,NZD"
+          TARGET_IMPACTS: "High,Medium"
+          TARGET_CURRENCIES: ""
         run: |
           if [ "${{ github.event.inputs.test_mode }}" = "true" ]; then
             python bot.py --test
