@@ -2,7 +2,7 @@
 """
 Forex Factory -> Telegram Automated Arabic News Bot (100% Free Stack)
 - Fetches live calendar results (Actual / Forecast / Previous) from Forex Factory
-- Generates Arabic technical summary & market reading via Gemini API (free tier)
+- Generates professional Arabic financial translation & market analysis via Gemini API
   with an automatic built-in Arabic fallback if Gemini API is unavailable
 - Posts formatted messages to a Telegram channel and tracks sent events
 """
@@ -10,7 +10,6 @@ Forex Factory -> Telegram Automated Arabic News Bot (100% Free Stack)
 import argparse
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,7 +17,7 @@ from typing import Any
 import requests
 from bs4 import BeautifulSoup
 
-# Optional imports (available in production / GitHub Actions)
+# Optional imports (installed in GitHub Actions / production)
 try:
     from curl_cffi import requests as cf_requests
 except ImportError:
@@ -38,17 +37,17 @@ TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
-# Comma-separated impact levels to track: High, Medium, Low
+# Default: High and Medium impact news
 TARGET_IMPACTS = {
     x.strip().lower()
-    for x in os.getenv("TARGET_IMPACTS", "High").split(",")
+    for x in os.getenv("TARGET_IMPACTS", "High,Medium").split(",")
     if x.strip()
 }
 
-# Comma-separated currencies to track (leave empty to track all)
+# Default: Empty = ALL currencies
 TARGET_CURRENCIES = {
     x.strip().upper()
-    for x in os.getenv("TARGET_CURRENCIES", "USD,EUR,GBP,JPY,CAD,AUD,CHF,NZD").split(",")
+    for x in os.getenv("TARGET_CURRENCIES", "").split(",")
     if x.strip()
 }
 
@@ -67,6 +66,33 @@ CURRENCY_META = {
     "CNY": {"country": "الصين", "flag": "🇨🇳", "name": "لليوان الصيني", "gold_inverse": False},
 }
 
+# Standard Arabic financial-market translations for fallback mode
+KNOWN_INDICATORS_AR = {
+    "cb consumer confidence": "مؤشر ثقة المستهلك (CB)",
+    "non-farm employment change": "التغير في الوظائف غير الزراعية (NFP)",
+    "adp non-farm employment change": "التغير في وظائف القطاع الخاص (ADP)",
+    "unemployment rate": "معدل البطالة",
+    "unemployment claims": "طلبات إعانة البطالة الأسبوعية",
+    "average hourly earnings m/m": "متوسط الأجور في الساعة (شهرياً)",
+    "cpi m/m": "مؤشر أسعار المستهلكين (CPI) - شهرياً",
+    "cpi y/y": "مؤشر أسعار المستهلكين (CPI) - سنوياً",
+    "core cpi m/m": "مؤشر أسعار المستهلكين الأساسي (Core CPI) - شهرياً",
+    "core cpi y/y": "مؤشر أسعار المستهلكين الأساسي (Core CPI) - سنوياً",
+    "ppi m/m": "مؤشر أسعار المنتجين (PPI) - شهرياً",
+    "core ppi m/m": "مؤشر أسعار المنتجين الأساسي (Core PPI) - شهرياً",
+    "core pce price index m/m": "مؤشر نفقات الاستهلاك الشخصي الأساسي (Core PCE) - شهرياً",
+    "gdp q/q": "الناتج المحلي الإجمالي (GDP) - ربع سنوي",
+    "gdp m/m": "الناتج المحلي الإجمالي (GDP) - شهرياً",
+    "ism manufacturing pmi": "مؤشر مديري المشتريات الصناعي (ISM)",
+    "ism services pmi": "مؤشر مديري المشتريات الخدمي (ISM)",
+    "retail sales m/m": "مبيعات التجزئة (شهرياً)",
+    "core retail sales m/m": "مبيعات التجزئة الأساسية (شهرياً)",
+    "jolts job openings": "فرص العمل (JOLTS)",
+    "prelim uom consumer sentiment": "مؤشر ثقة المستهلك من جامعة ميشيغان (UoM)",
+    "crude oil inventories": "مخزونات النفط الخام الأمريكية",
+    "federal funds rate": "قرار سعر الفائدة الفيدرالي",
+}
+
 
 def load_sent_ids() -> set[str]:
     if not STATE_FILE.exists():
@@ -79,7 +105,6 @@ def load_sent_ids() -> set[str]:
 
 
 def save_sent_ids(sent_ids: set[str]) -> None:
-    # Keep last 500 IDs to avoid unbounded file growth
     trimmed = sorted(sent_ids)[-500:]
     STATE_FILE.write_text(
         json.dumps({"sent_ids": trimmed}, ensure_ascii=False, indent=2) + "\n",
@@ -133,11 +158,12 @@ def _extract_impact(row: Any) -> str:
 
 
 def _extract_sentiment(actual_cell: Any) -> str:
-    """Detect Forex Factory's built-in green (better) / red (worse) color tag."""
     if not actual_cell:
         return "neutral"
     span = actual_cell.find("span")
-    classes = " ".join((span.get("class", []) if span else []) + actual_cell.get("class", [])).lower()
+    classes = " ".join(
+        (span.get("class", []) if span else []) + actual_cell.get("class", [])
+    ).lower()
     if "better" in classes:
         return "positive"
     if "worse" in classes:
@@ -173,7 +199,6 @@ def parse_calendar_events(html: str) -> list[dict[str, str]]:
         impact = _extract_impact(row)
         sentiment = _extract_sentiment(actual_cell)
 
-        # Only process events that have an actual result published
         if not actual or not currency or not title:
             continue
 
@@ -195,20 +220,12 @@ def parse_calendar_events(html: str) -> list[dict[str, str]]:
     return events
 
 
-def _parse_number(val: str) -> float | None:
-    cleaned = re.sub(r"[^0-9.\-]", "", val or "")
-    try:
-        return float(cleaned) if cleaned else None
-    except ValueError:
-        return None
-
-
 def build_fallback_message(event: dict[str, str]) -> str:
-    """Clean Arabic formatter matching the exact user template without external AI."""
     cur = event["currency"]
     meta = CURRENCY_META.get(
         cur, {"country": cur, "flag": "🌐", "name": f"لعملة {cur}", "gold_inverse": False}
     )
+    ar_title = KNOWN_INDICATORS_AR.get(event["title"].strip().lower(), event["title"])
     sentiment = event["sentiment"]
 
     if sentiment == "positive":
@@ -216,41 +233,49 @@ def build_fallback_message(event: dict[str, str]) -> str:
         if meta["gold_inverse"]:
             result_line += " وسلبي للذهب 🥇"
         summary = (
-            f"سجل مؤشر {event['title']} قراءة فعلية عند {event['actual']} مقارنة بالتقديرات البالغة "
-            f"{event['forecast']} والقراءة السابقة {event['previous']}، ما يعكس أداءً أفضل من المتوقع."
+            f"سجل {ar_title} قراءة فعلية عند {event['actual']} متجاوزاً التقديرات البالغة "
+            f"{event['forecast']} ومقابل القراءة السابقة {event['previous']}، ما يعكس أداءً أفضل من المتوقع."
         )
         market_read = (
-            f"قد تدعم هذه القراءة تحركات العملة ({cur}) خلال التداولات، "
-            + ("مع احتمالية زيادة الضغوط على الذهب ومتابعة توقعات السياسة النقدية الأمريكية." if meta["gold_inverse"] else "مع متابعة ردة فعل السوق وتوقعات السياسة النقدية.")
+            f"قد يدعم هذا الأداء تحركات {cur} خلال التداولات، "
+            + (
+                "ويزيد الضغوط على الذهب مع متابعة توقعات النمو والسياسة النقدية الأمريكية."
+                if meta["gold_inverse"]
+                else "مع متابعة تفاعل السوق مع توقعات السياسة النقدية."
+            )
         )
     elif sentiment == "negative":
         result_line = f"سلبي {meta['name']} 💵"
         if meta["gold_inverse"]:
             result_line += " وإيجابي للذهب 🥇"
         summary = (
-            f"جاءت قراءة {event['title']} عند {event['actual']} دون التقديرات البالغة "
+            f"جاءت قراءة {ar_title} عند {event['actual']} دون التقديرات البالغة "
             f"{event['forecast']} ومقابل القراءة السابقة {event['previous']}، ما يشير إلى تباطؤ نسبي."
         )
         market_read = (
-            f"قد تضغط هذه القراءة على العملة ({cur}) على المدى القصير، "
-            + ("ما قد يمنح الذهب دعمًا إضافيًا مع تقييم السوق لتوقعات الفائدة الأمريكية." if meta["gold_inverse"] else "مع ترقب تفاعل الأسواق مع البيانات الاقتصادية المقبلة.")
+            f"قد تضغط هذه القراءة على {cur} على المدى القصير، "
+            + (
+                "ما قد يمنح الذهب دعماً إضافياً مع تقييم الأسواق لتوقعات الفائدة الأمريكية."
+                if meta["gold_inverse"]
+                else "مع ترقب تفاعل الأسواق مع البيانات الاقتصادية المقبلة."
+            )
         )
     else:
         result_line = f"محايد {meta['name']} 💵"
         if meta["gold_inverse"]:
             result_line += " ومحايد للذهب 🥇"
         summary = (
-            f"صدرت قراءة {event['title']} عند {event['actual']} مقابل التقديرات البالغة "
+            f"صدرت قراءة {ar_title} عند {event['actual']} مقارنة بالتقديرات البالغة "
             f"{event['forecast']} والقراءة السابقة {event['previous']}."
         )
         market_read = (
-            f"يُتوقع أن يكون التأثير محدودًا ومتوازنًا على {cur} مع استمرار متابعة السوق للبيانات القادمة."
+            f"يُتوقع أن يكون التأثير محدوداً ومتوازناً على {cur} مع استمرار متابعة البيانات القادمة."
         )
 
     gold_tag = " #الذهب" if meta["gold_inverse"] else ""
     return (
         f"📊 {meta['country']} - {meta['flag']}\n"
-        f"💵 {event['title']}\n"
+        f"💵 {ar_title}\n"
         f"▪️ السابق: {event['previous']}\n"
         f"▪️ التقدير: {event['forecast']}\n"
         f"▫️ الحالي: {event['actual']}\n\n"
@@ -275,13 +300,42 @@ def format_with_gemini(event: dict[str, str]) -> str:
         "neutral": "محايد أو مطابق للتوقعات",
     }.get(event["sentiment"], "محايد")
 
-    prompt = f"""أنت محلل اقتصادي محترف لقناة تداول عربية على تليجرام.
-صُغ الخبر الاقتصادي التالي باللغة العربية الفصحى السلسة بنفس القالب والإيموجيز بالضبط، دون إضافة أي مقدمات أو نص خارج القالب:
+    gold_instruction = (
+        "واذكر التأثير العكسي على الذهب بصياغة قصيرة مثل: وسلبي للذهب 🥇 أو وإيجابي للذهب 🥇"
+        if meta["gold_inverse"]
+        else "ولا تذكر الذهب"
+    )
+    gold_market = " والذهب" if meta["gold_inverse"] else ""
+    gold_tag = " #الذهب" if meta["gold_inverse"] else ""
+
+    prompt = f"""أنت محلل اقتصادي ومترجم مالي محترف متخصص في أسواق الفوركس والأسهم والسلع (بأسلوب منصات التحليل المالي العربية مثل Investing وبلومبرغ الشرق).
+صُغ الخبر الاقتصادي التالي باللغة العربية الاحترافية بنفس القالب والإيموجيز بالضبط، دون إضافة أي مقدمات أو نص خارج القالب.
+
+قواعد إلزامية للترجمة المالية (مهم جداً):
+1. يُمنع منعاً باتاً الترجمة الحرفية للاختصارات أو أسماء المؤسسات الاقتصادية؛ استخدم المصطلح المالي العربي المتداول فقط، واترك الاختصار الإنجليزي بين قوسين إن لزم.
+2. أمثلة مرجعية للالتزام بها:
+   - CB Consumer Confidence -> مؤشر ثقة المستهلك (CB)  [ممنوع ترجمة CB حرفياً]
+   - Non-Farm Employment Change -> التغير في الوظائف غير الزراعية (NFP)
+   - ADP Non-Farm Employment Change -> التغير في وظائف القطاع الخاص (ADP)
+   - CPI / Core CPI -> مؤشر أسعار المستهلكين (CPI) / الأساسي (Core CPI)
+   - PPI / Core PPI -> مؤشر أسعار المنتجين (PPI) / الأساسي (Core PPI)
+   - PCE / Core PCE -> مؤشر نفقات الاستهلاك الشخصي (PCE) / الأساسي (Core PCE)
+   - ISM Manufacturing PMI -> مؤشر مديري المشتريات الصناعي (ISM)
+   - ISM Services PMI -> مؤشر مديري المشتريات الخدمي (ISM)
+   - GDP -> الناتج المحلي الإجمالي (GDP)
+   - JOLTS Job Openings -> فرص العمل (JOLTS)
+   - UoM Consumer Sentiment -> مؤشر ثقة المستهلك من جامعة ميشيغان (UoM)
+   - Unemployment Claims -> طلبات إعانة البطالة الأسبوعية
+   - Retail Sales -> مبيعات التجزئة
+   - m/m -> (شهرياً) | q/q -> (ربع سنوي) | y/y -> (سنوياً)
+   - اختصارات مثل ZEW، Ifo، GfK، KOF، BRC، RBA، ECB، BOE، BOJ، SNB، FOMC تبقى باختصارها أو اسمها المالي المعروف.
+3. لا تكتب اسم المؤشر الإنجليزي كاملاً بجانب الاسم العربي؛ يكفي الاسم العربي الاحترافي مع الاختصار بين قوسين فقط.
+4. اجعل سطر النتيجة موجزاً ومباشراً مثل: "إيجابي بقوة للدولار الأمريكي 💵 وسلبي للذهب 🥇" دون حشو مثل "وتأثير عكسي...".
 
 بيانات الخبر:
 - الدولة: {meta['country']} {meta['flag']}
 - العملة: {cur}
-- اسم المؤشر بالإنجليزية: {event['title']}
+- اسم المؤشر: {event['title']}
 - السابق: {event['previous']}
 - التقدير: {event['forecast']}
 - الحالي (الفعلي): {event['actual']}
@@ -289,17 +343,17 @@ def format_with_gemini(event: dict[str, str]) -> str:
 
 القالب المطلوب حرفياً:
 📊 {meta['country']} - {meta['flag']}
-💵 [ترجمة عربية دقيقة لاسم المؤشر مع الاختصار إن وجد]
+💵 [اسم المؤشر بالترجمة المالية الاحترافية]
 ▪️ السابق: {event['previous']}
 ▪️ التقدير: {event['forecast']}
 ▫️ الحالي: {event['actual']}
 
-⬅️ النتيجة: [حدد بدقة: إيجابي/إيجابي بقوة/سلبي/سلبي بقوة/محايد {meta['name']} 💵 {"واذكر التأثير العكسي على الذهب 🥇" if meta['gold_inverse'] else ""}]
+⬅️ النتيجة: [إيجابي/إيجابي بقوة/سلبي/سلبي بقوة/محايد {meta['name']} 💵 {gold_instruction}]
 
-🔹 شرح مختصر: [جملة إلى جملتين تقارن القراءة الحالية بالتقدير والسابق وتوضح معناها الاقتصادي بدقة]
-🎯 قراءة السوق: [جملة واحدة مركزة حول التأثير المحتمل على العملة{" والذهب" if meta['gold_inverse'] else ""} وتوقعات السياسة النقدية]
+🔹 شرح مختصر: [جملة إلى جملتين تقارن القراءة الحالية بالتقدير والسابق وتوضح دلالتها الاقتصادية بلغة مالية رصينة]
+🎯 قراءة السوق: [جملة تحليلية مركزة حول التأثير المحتمل على العملة{gold_market} وتوقعات النمو والسياسة النقدية]
 
-#تداول #اسهم #سوق_الاسهم #تاسي #tasi #سوق_العملات #forex #{cur}{" #الذهب" if meta['gold_inverse'] else ""}
+#تداول #اسهم #سوق_الاسهم #تاسي #tasi #سوق_العملات #forex #{cur}{gold_tag}
 """
 
     try:
@@ -332,7 +386,8 @@ def send_telegram_message(text: str) -> None:
         },
         timeout=20,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(f"Telegram API error ({resp.status_code}): {resp.text}")
     payload = resp.json()
     if not payload.get("ok"):
         raise RuntimeError(f"Telegram API error: {payload}")
