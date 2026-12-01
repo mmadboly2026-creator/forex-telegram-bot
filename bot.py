@@ -2,22 +2,25 @@
 """
 Forex Factory -> Telegram Automated Arabic News Bot (100% Free Stack)
 - Fetches live calendar results (Actual / Forecast / Previous) from Forex Factory
-- Generates professional Arabic financial translation & market analysis via Gemini API
-  with an automatic built-in Arabic fallback if Gemini API is unavailable
-- Posts formatted messages to a Telegram channel and tracks sent events
+- Computes exact numeric comparisons in Python BEFORE calling Gemini API
+  (prevents direction contradictions like saying "above expectations" when actual < forecast)
+- Generates balanced, professional Arabic financial analysis in Telegram HTML format
+- Supports continuous polling loop (--loop-minutes / --interval) to cut delivery delay
 """
 
 import argparse
+import html as html_lib
 import json
 import os
+import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import requests
 from bs4 import BeautifulSoup
 
-# Optional imports (installed in GitHub Actions / production)
 try:
     from curl_cffi import requests as cf_requests
 except ImportError:
@@ -66,7 +69,6 @@ CURRENCY_META = {
     "CNY": {"country": "الصين", "flag": "🇨🇳", "name": "لليوان الصيني", "gold_inverse": False},
 }
 
-# Standard Arabic financial-market translations for fallback mode
 KNOWN_INDICATORS_AR = {
     "cb consumer confidence": "مؤشر ثقة المستهلك (CB)",
     "non-farm employment change": "التغير في الوظائف غير الزراعية (NFP)",
@@ -76,6 +78,8 @@ KNOWN_INDICATORS_AR = {
     "average hourly earnings m/m": "متوسط الأجور في الساعة (شهرياً)",
     "cpi m/m": "مؤشر أسعار المستهلكين (CPI) - شهرياً",
     "cpi y/y": "مؤشر أسعار المستهلكين (CPI) - سنوياً",
+    "cpi flash estimate y/y": "مؤشر أسعار المستهلكين (CPI) الأولي (سنوياً)",
+    "core cpi flash estimate y/y": "مؤشر أسعار المستهلكين الأساسي (Core CPI) الأولي (سنوياً)",
     "core cpi m/m": "مؤشر أسعار المستهلكين الأساسي (Core CPI) - شهرياً",
     "core cpi y/y": "مؤشر أسعار المستهلكين الأساسي (Core CPI) - سنوياً",
     "ppi m/m": "مؤشر أسعار المنتجين (PPI) - شهرياً",
@@ -116,6 +120,7 @@ def fetch_calendar_html(url: str = FOREX_FACTORY_URL) -> str:
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
     }
     if cf_requests is not None:
         resp = cf_requests.get(url, impersonate="chrome", headers=headers, timeout=30)
@@ -220,68 +225,146 @@ def parse_calendar_events(html: str) -> list[dict[str, str]]:
     return events
 
 
+def parse_numeric_value(raw: str) -> float | None:
+    """Convert strings like '3.7%', '-1.6%', '92K', '1.52B', '7.49M' to float."""
+    if not raw or raw.strip() in {"—", "-", ""}:
+        return None
+    s = raw.strip().replace(",", "").replace("%", "")
+    mult = 1.0
+    if s.endswith(("K", "k")):
+        mult, s = 1e3, s[:-1]
+    elif s.endswith(("M", "m")):
+        mult, s = 1e6, s[:-1]
+    elif s.endswith(("B", "b")):
+        mult, s = 1e9, s[:-1]
+    elif s.endswith(("T", "t")):
+        mult, s = 1e12, s[:-1]
+    match = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not match:
+        return None
+    try:
+        return float(match.group(0)) * mult
+    except ValueError:
+        return None
+
+
+def analyze_numeric_relation(event: dict[str, str]) -> dict[str, str]:
+    """Deterministically compute Actual vs Forecast and Actual vs Previous."""
+    a = parse_numeric_value(event["actual"])
+    f = parse_numeric_value(event["forecast"])
+    p = parse_numeric_value(event["previous"])
+
+    vs_forecast_code = "unknown"
+    vs_forecast_ar = "لا يوجد تقدير رقمي متاح للمقارنة"
+    if a is not None and f is not None:
+        if a > f:
+            vs_forecast_code = "above"
+            vs_forecast_ar = f"أعلى من التقدير ({event['actual']} > {event['forecast']}) — استخدم: أعلى من التوقعات / متجاوزة التوقعات"
+        elif a < f:
+            vs_forecast_code = "below"
+            vs_forecast_ar = f"أقل من التقدير ({event['actual']} < {event['forecast']}) — استخدم: دون التوقعات / أقل من التوقعات (وممنوع قول متجاوزة التوقعات)"
+        else:
+            vs_forecast_code = "equal"
+            vs_forecast_ar = f"مطابقة للتقدير ({event['actual']} = {event['forecast']}) — استخدم: مطابقة للتوقعات"
+
+    vs_previous_code = "unknown"
+    vs_previous_ar = "لا توجد قراءة سابقة متاحة للمقارنة"
+    if a is not None and p is not None:
+        if a > p:
+            vs_previous_code = "above"
+            vs_previous_ar = f"أعلى من القراءة السابقة ({event['actual']} > {event['previous']})"
+        elif a < p:
+            vs_previous_code = "below"
+            vs_previous_ar = f"أقل من القراءة السابقة ({event['actual']} < {event['previous']})"
+        else:
+            vs_previous_code = "equal"
+            vs_previous_ar = f"مستقرة عند نفس القراءة السابقة ({event['actual']} = {event['previous']})"
+
+    return {
+        "vs_forecast_code": vs_forecast_code,
+        "vs_forecast_ar": vs_forecast_ar,
+        "vs_previous_code": vs_previous_code,
+        "vs_previous_ar": vs_previous_ar,
+    }
+
+
+def has_direction_contradiction(text: str, vs_forecast_code: str) -> bool:
+    """Catch LLM hallucinations that contradict the real numeric comparison."""
+    above_phrases = ("متجاوزة التوقعات", "متجاوزاً التوقعات", "أعلى من التوقعات", "أعلى من التقديرات", "فاقت التوقعات")
+    below_phrases = ("دون التوقعات", "أقل من التوقعات", "أقل من التقديرات", "دون التقديرات")
+
+    if vs_forecast_code == "below" and any(p in text for p in above_phrases):
+        return True
+    if vs_forecast_code == "above" and any(p in text for p in below_phrases):
+        return True
+    return False
+
+
 def build_fallback_message(event: dict[str, str]) -> str:
     cur = event["currency"]
     meta = CURRENCY_META.get(
         cur, {"country": cur, "flag": "🌐", "name": f"لعملة {cur}", "gold_inverse": False}
     )
     ar_title = KNOWN_INDICATORS_AR.get(event["title"].strip().lower(), event["title"])
+    rel = analyze_numeric_relation(event)
     sentiment = event["sentiment"]
 
+    if rel["vs_forecast_code"] == "above":
+        comp_phrase = "أعلى من التوقعات"
+    elif rel["vs_forecast_code"] == "below":
+        comp_phrase = "دون التوقعات"
+    elif rel["vs_forecast_code"] == "equal":
+        comp_phrase = "مطابقة للتوقعات"
+    else:
+        comp_phrase = "وفق البيانات الصادرة"
+
     if sentiment == "positive":
-        result_line = f"إيجابي {meta['name']} 💵"
+        result_line = f"إيجابي مبدئياً {meta['name']} {meta['flag']}"
         if meta["gold_inverse"]:
-            result_line += " وسلبي للذهب 🥇"
-        summary = (
-            f"سجل {ar_title} قراءة فعلية عند {event['actual']} متجاوزاً التقديرات البالغة "
-            f"{event['forecast']} ومقابل القراءة السابقة {event['previous']}، ما يعكس أداءً أفضل من المتوقع."
-        )
+            result_line = f"إيجابي مبدئياً {meta['name']} 💵 وسلبي للذهب 🥇"
         market_read = (
-            f"قد يدعم هذا الأداء تحركات {cur} خلال التداولات، "
+            f"قد تدعم هذه القراءة تحركات {cur} على المدى القصير، "
             + (
-                "ويزيد الضغوط على الذهب مع متابعة توقعات النمو والسياسة النقدية الأمريكية."
+                "وتزيد الضغوط على الذهب، مع بقاء الاتجاه مرتبطاً بتوقعات الفائدة وتصريحات الفيدرالي."
                 if meta["gold_inverse"]
-                else "مع متابعة تفاعل السوق مع توقعات السياسة النقدية."
+                else "مع بقاء الاتجاه مرتبطاً بتوقعات أسعار الفائدة وتصريحات مسؤولي البنك المركزي."
             )
         )
     elif sentiment == "negative":
-        result_line = f"سلبي {meta['name']} 💵"
+        result_line = f"سلبي مبدئياً {meta['name']} {meta['flag']}"
         if meta["gold_inverse"]:
-            result_line += " وإيجابي للذهب 🥇"
-        summary = (
-            f"جاءت قراءة {ar_title} عند {event['actual']} دون التقديرات البالغة "
-            f"{event['forecast']} ومقابل القراءة السابقة {event['previous']}، ما يشير إلى تباطؤ نسبي."
-        )
+            result_line = f"سلبي مبدئياً {meta['name']} 💵 وإيجابي للذهب 🥇"
         market_read = (
-            f"قد تضغط هذه القراءة على {cur} على المدى القصير، "
+            f"قد يحد هذا الأداء من جاذبية {cur} ويدعم الضغوط البيعية عليه، "
             + (
-                "ما قد يمنح الذهب دعماً إضافياً مع تقييم الأسواق لتوقعات الفائدة الأمريكية."
+                "ما قد يمنح الذهب دعماً إضافياً، مع متابعة توقعات أسعار الفائدة وتصريحات الفيدرالي."
                 if meta["gold_inverse"]
-                else "مع ترقب تفاعل الأسواق مع البيانات الاقتصادية المقبلة."
+                else "مع بقاء اتجاه العملة مرتبطاً بتوقعات أسعار الفائدة وتصريحات مسؤولي البنك المركزي."
             )
         )
     else:
-        result_line = f"محايد {meta['name']} 💵"
+        result_line = f"محايد {meta['name']} {meta['flag']}"
         if meta["gold_inverse"]:
-            result_line += " ومحايد للذهب 🥇"
-        summary = (
-            f"صدرت قراءة {ar_title} عند {event['actual']} مقارنة بالتقديرات البالغة "
-            f"{event['forecast']} والقراءة السابقة {event['previous']}."
-        )
+            result_line = f"محايد {meta['name']} 💵 ومحايد للذهب 🥇"
         market_read = (
-            f"يُتوقع أن يكون التأثير محدوداً ومتوازناً على {cur} مع استمرار متابعة البيانات القادمة."
+            f"يُتوقع أن يكون التأثير محدوداً ومتوازناً على {cur} مع استمرار متابعة البيانات المقبلة."
         )
+
+    summary = (
+        f"جاءت القراءة الفعلية لمؤشر {ar_title} {comp_phrase}، مسجلة {event['actual']} "
+        f"مقارنة بـ {event['forecast']} متوقعة و{event['previous']} في القراءة السابقة."
+    )
 
     gold_tag = " #الذهب" if meta["gold_inverse"] else ""
     return (
-        f"📊 {meta['country']} - {meta['flag']}\n"
-        f"💵 {ar_title}\n"
-        f"▪️ السابق: {event['previous']}\n"
-        f"▪️ التقدير: {event['forecast']}\n"
-        f"▫️ الحالي: {event['actual']}\n\n"
+        f"📊 {meta['country']} - {meta['flag']}\n\n"
+        f"💵 {html_lib.escape(ar_title)}\n\n"
+        f"▪️ السابق: {html_lib.escape(event['previous'])}\n"
+        f"▪️ التقدير: {html_lib.escape(event['forecast'])}\n"
+        f"▫️ الفعلي: {html_lib.escape(event['actual'])}\n\n"
         f"⬅️ النتيجة: {result_line}\n\n"
-        f"🔹 شرح مختصر: {summary}\n"
-        f"🎯 قراءة السوق: {market_read}\n\n"
+        f"🔹 <b>شرح مختصر:</b> {html_lib.escape(summary)}\n\n"
+        f"🎯 <b>قراءة السوق:</b> {html_lib.escape(market_read)}\n\n"
         f"#تداول #اسهم #سوق_الاسهم #تاسي #tasi #سوق_العملات #forex #{cur}{gold_tag}"
     )
 
@@ -294,43 +377,40 @@ def format_with_gemini(event: dict[str, str]) -> str:
     meta = CURRENCY_META.get(
         cur, {"country": cur, "flag": "🌐", "name": f"لعملة {cur}", "gold_inverse": False}
     )
+    rel = analyze_numeric_relation(event)
     sentiment_hint = {
         "positive": "إيجابي للعملة (أفضل من المتوقع حسب تصنيف Forex Factory)",
         "negative": "سلبي للعملة (أسوأ من المتوقع حسب تصنيف Forex Factory)",
         "neutral": "محايد أو مطابق للتوقعات",
     }.get(event["sentiment"], "محايد")
 
-    gold_instruction = (
-        "واذكر التأثير العكسي على الذهب بصياغة قصيرة مثل: وسلبي للذهب 🥇 أو وإيجابي للذهب 🥇"
-        if meta["gold_inverse"]
-        else "ولا تذكر الذهب"
-    )
-    gold_market = " والذهب" if meta["gold_inverse"] else ""
+    if meta["gold_inverse"]:
+        result_guide = f"إيجابي مبدئياً/إيجابي بقوة/سلبي مبدئياً/سلبي بقوة/محايد {meta['name']} 💵 وسلبي/وإيجابي للذهب 🥇"
+    else:
+        result_guide = f"إيجابي مبدئياً/إيجابي بقوة/سلبي مبدئياً/سلبي بقوة/محايد {meta['name']} {meta['flag']} (ولا تذكر الذهب)"
+
     gold_tag = " #الذهب" if meta["gold_inverse"] else ""
 
     prompt = f"""أنت محلل اقتصادي ومترجم مالي محترف متخصص في أسواق الفوركس والأسهم والسلع (بأسلوب منصات التحليل المالي العربية مثل Investing وبلومبرغ الشرق).
-صُغ الخبر الاقتصادي التالي باللغة العربية الاحترافية بنفس القالب والإيموجيز بالضبط، دون إضافة أي مقدمات أو نص خارج القالب.
+صُغ الخبر الاقتصادي التالي باللغة العربية الاحترافية المتزنة بنفس القالب والإيموجيز بالضبط، دون إضافة أي مقدمات أو نص خارج القالب.
 
-قواعد إلزامية للترجمة المالية (مهم جداً):
-1. يُمنع منعاً باتاً الترجمة الحرفية للاختصارات أو أسماء المؤسسات الاقتصادية؛ استخدم المصطلح المالي العربي المتداول فقط، واترك الاختصار الإنجليزي بين قوسين إن لزم.
-2. أمثلة مرجعية للالتزام بها:
-   - CB Consumer Confidence -> مؤشر ثقة المستهلك (CB)  [ممنوع ترجمة CB حرفياً]
+حقائق رقمية محسوبة مسبقاً (التزم بها حرفياً ولا تعكسها أبداً):
+- المقارنة بالتقدير: {rel['vs_forecast_ar']}
+- المقارنة بالقراءة السابقة: {rel['vs_previous_ar']}
+- اتجاه التأثير على العملة وفق Forex Factory: {sentiment_hint}
+
+قواعد إلزامية للترجمة والتحليل:
+1. يُمنع الترجمة الحرفية للاختصارات؛ استخدم المصطلح المالي المتداول فقط مع الاختصار بين قوسين:
+   - CB Consumer Confidence -> مؤشر ثقة المستهلك (CB)
+   - CPI Flash Estimate y/y -> مؤشر أسعار المستهلكين (CPI) الأولي (سنوياً)
    - Non-Farm Employment Change -> التغير في الوظائف غير الزراعية (NFP)
    - ADP Non-Farm Employment Change -> التغير في وظائف القطاع الخاص (ADP)
-   - CPI / Core CPI -> مؤشر أسعار المستهلكين (CPI) / الأساسي (Core CPI)
-   - PPI / Core PPI -> مؤشر أسعار المنتجين (PPI) / الأساسي (Core PPI)
-   - PCE / Core PCE -> مؤشر نفقات الاستهلاك الشخصي (PCE) / الأساسي (Core PCE)
-   - ISM Manufacturing PMI -> مؤشر مديري المشتريات الصناعي (ISM)
-   - ISM Services PMI -> مؤشر مديري المشتريات الخدمي (ISM)
-   - GDP -> الناتج المحلي الإجمالي (GDP)
-   - JOLTS Job Openings -> فرص العمل (JOLTS)
-   - UoM Consumer Sentiment -> مؤشر ثقة المستهلك من جامعة ميشيغان (UoM)
-   - Unemployment Claims -> طلبات إعانة البطالة الأسبوعية
-   - Retail Sales -> مبيعات التجزئة
+   - ISM Manufacturing/Services PMI -> مؤشر مديري المشتريات الصناعي/الخدمي (ISM)
+   - GDP -> الناتج المحلي الإجمالي (GDP) | JOLTS -> فرص العمل (JOLTS) | UoM -> جامعة ميشيغان (UoM)
    - m/m -> (شهرياً) | q/q -> (ربع سنوي) | y/y -> (سنوياً)
-   - اختصارات مثل ZEW، Ifo، GfK، KOF، BRC، RBA، ECB، BOE، BOJ، SNB، FOMC تبقى باختصارها أو اسمها المالي المعروف.
-3. لا تكتب اسم المؤشر الإنجليزي كاملاً بجانب الاسم العربي؛ يكفي الاسم العربي الاحترافي مع الاختصار بين قوسين فقط.
-4. اجعل سطر النتيجة موجزاً ومباشراً مثل: "إيجابي بقوة للدولار الأمريكي 💵 وسلبي للذهب 🥇" دون حشو مثل "وتأثير عكسي...".
+2. لا تكرر اسم المؤشر بالإنجليزية بالكامل بجانب الاسم العربي.
+3. التزم بنبرة تحليلية متزنة غير جازمة في "قراءة السوق" (استخدم عبارات مثل "قد يقلل / قد يدعم / مع بقاء اتجاه العملة مرتبطاً بتوقعات أسعار الفائدة وتصريحات مسؤولي البنك المركزي") ولا تخترع أسباباً غير موجودة مثل "التعثر الاقتصادي".
+4. استخدم وسم <b>...</b> فقط للعنوانين <b>شرح مختصر:</b> و <b>قراءة السوق:</b>، ولا تستخدم نجوم ** إطلاقاً.
 
 بيانات الخبر:
 - الدولة: {meta['country']} {meta['flag']}
@@ -338,20 +418,22 @@ def format_with_gemini(event: dict[str, str]) -> str:
 - اسم المؤشر: {event['title']}
 - السابق: {event['previous']}
 - التقدير: {event['forecast']}
-- الحالي (الفعلي): {event['actual']}
-- اتجاه التأثير وفق Forex Factory: {sentiment_hint}
+- الفعلي: {event['actual']}
 
 القالب المطلوب حرفياً:
 📊 {meta['country']} - {meta['flag']}
+
 💵 [اسم المؤشر بالترجمة المالية الاحترافية]
+
 ▪️ السابق: {event['previous']}
 ▪️ التقدير: {event['forecast']}
-▫️ الحالي: {event['actual']}
+▫️ الفعلي: {event['actual']}
 
-⬅️ النتيجة: [إيجابي/إيجابي بقوة/سلبي/سلبي بقوة/محايد {meta['name']} 💵 {gold_instruction}]
+⬅️ النتيجة: [{result_guide}]
 
-🔹 شرح مختصر: [جملة إلى جملتين تقارن القراءة الحالية بالتقدير والسابق وتوضح دلالتها الاقتصادية بلغة مالية رصينة]
-🎯 قراءة السوق: [جملة تحليلية مركزة حول التأثير المحتمل على العملة{gold_market} وتوقعات النمو والسياسة النقدية]
+🔹 <b>شرح مختصر:</b> [جملة دقيقة تذكر بوضوح الأرقام الفعلية مقابل التقدير والسابق وفق الحقائق الرقمية أعلاه وتوضح الدلالة الاقتصادية]
+
+🎯 <b>قراءة السوق:</b> [جملتان متزنتان حول التأثير المحتمل على العملة والسياسة النقدية مع الإشارة إلى ارتباط الاتجاه بتوقعات الفائدة وتصريحات البنك المركزي]
 
 #تداول #اسهم #سوق_الاسهم #تاسي #tasi #سوق_العملات #forex #{cur}{gold_tag}
 """
@@ -363,7 +445,15 @@ def format_with_gemini(event: dict[str, str]) -> str:
             contents=prompt,
         )
         text = (response.text or "").strip()
+        # Strip accidental markdown bold if model outputs **
+        text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
         if text and "📊" in text and "⬅️" in text:
+            if has_direction_contradiction(text, rel["vs_forecast_code"]):
+                print(
+                    "[WARN] Detected direction contradiction in Gemini output; using safe deterministic fallback.",
+                    file=sys.stderr,
+                )
+                return build_fallback_message(event)
             return text
     except Exception as exc:
         print(f"[WARN] Gemini formatting failed, using fallback: {exc}", file=sys.stderr)
@@ -382,6 +472,7 @@ def send_telegram_message(text: str) -> None:
         json={
             "chat_id": TELEGRAM_CHANNEL_ID,
             "text": text,
+            "parse_mode": "HTML",
             "disable_web_page_preview": True,
         },
         timeout=20,
@@ -393,32 +484,9 @@ def send_telegram_message(text: str) -> None:
         raise RuntimeError(f"Telegram API error: {payload}")
 
 
-def run(test_mode: bool = False) -> int:
-    if test_mode:
-        sample_event = {
-            "id": "test-cb-consumer-confidence",
-            "date": "Test",
-            "currency": "USD",
-            "impact": "high",
-            "title": "CB Consumer Confidence",
-            "actual": "103.3",
-            "forecast": "92.4",
-            "previous": "91.7",
-            "sentiment": "positive",
-        }
-        msg = format_with_gemini(sample_event)
-        print("=== TEST MESSAGE PREVIEW ===")
-        print(msg)
-        if TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID:
-            send_telegram_message(msg)
-            print("[OK] Test message sent to Telegram.")
-        else:
-            print("[INFO] Telegram secrets not set; skipped live send.")
-        return 0
-
-    sent_ids = load_sent_ids()
-    html = fetch_calendar_html()
-    events = parse_calendar_events(html)
+def check_once(sent_ids: set[str]) -> int:
+    html_text = fetch_calendar_html()
+    events = parse_calendar_events(html_text)
     print(f"[INFO] Found {len(events)} released events today.")
 
     newly_sent = 0
@@ -436,9 +504,55 @@ def run(test_mode: bool = False) -> int:
         newly_sent += 1
         print(f"[SENT] {event['currency']} - {event['title']} ({event['actual']})")
 
-    if newly_sent > 0:
-        save_sent_ids(sent_ids)
-    print(f"[DONE] Sent {newly_sent} new event(s).")
+    return newly_sent
+
+
+def run(test_mode: bool = False, loop_minutes: float = 0.0, interval_sec: int = 45) -> int:
+    if test_mode:
+        sample_event = {
+            "id": "test-eur-cpi-flash",
+            "date": "Test",
+            "currency": "EUR",
+            "impact": "high",
+            "title": "CPI Flash Estimate y/y",
+            "actual": "3.7%",
+            "forecast": "3.8%",
+            "previous": "4.0%",
+            "sentiment": "negative",
+        }
+        msg = format_with_gemini(sample_event)
+        print("=== TEST MESSAGE PREVIEW ===")
+        print(msg)
+        if TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID:
+            send_telegram_message(msg)
+            print("[OK] Test message sent to Telegram.")
+        else:
+            print("[INFO] Telegram secrets not set; skipped live send.")
+        return 0
+
+    sent_ids = load_sent_ids()
+    total_sent = 0
+    deadline = time.monotonic() + max(0.0, loop_minutes * 60.0)
+    iteration = 0
+
+    while True:
+        iteration += 1
+        try:
+            sent_now = check_once(sent_ids)
+            if sent_now > 0:
+                save_sent_ids(sent_ids)
+                total_sent += sent_now
+        except Exception as exc:
+            print(f"[WARN] Check #{iteration} failed: {exc}", file=sys.stderr)
+
+        remaining = deadline - time.monotonic()
+        if loop_minutes <= 0 or remaining <= 5:
+            break
+        sleep_time = min(interval_sec, remaining)
+        print(f"[WAIT] Sleeping {int(sleep_time)}s before next check...")
+        time.sleep(sleep_time)
+
+    print(f"[DONE] Total sent this run: {total_sent}")
     return 0
 
 
@@ -449,5 +563,23 @@ if __name__ == "__main__":
         action="store_true",
         help="Send a single sample message to verify formatting and Telegram setup.",
     )
+    parser.add_argument(
+        "--loop-minutes",
+        type=float,
+        default=0.0,
+        help="Continuously poll for N minutes (e.g. 4.5) to reduce news latency.",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=45,
+        help="Seconds between checks when --loop-minutes > 0 (default: 45).",
+    )
     args = parser.parse_args()
-    sys.exit(run(test_mode=args.test))
+    sys.exit(
+        run(
+            test_mode=args.test,
+            loop_minutes=args.loop_minutes,
+            interval_sec=args.interval,
+        )
+    )
